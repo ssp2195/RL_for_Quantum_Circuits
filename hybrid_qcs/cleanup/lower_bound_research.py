@@ -225,7 +225,7 @@ def stream(case, completion, b, measured, restricted=False, activation_measured=
         nonlocal node
         node=node.add(problem,op)
     def run_pass(registers, corrections, lin=0):
-        nonlocal passes
+        nonlocal passes, node
         passes+=1
         for j,ev in enumerate(evs):
             if not (lin>>j&1 or any(mask>>j&1 for _,mask in registers+corrections)):
