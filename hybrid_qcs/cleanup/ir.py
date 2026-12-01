@@ -73,7 +73,7 @@ class Instruction:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'wires', tuple(self.wires))
-        arity = {'AND': 3, 'UNAND': 3, 'Z': 1, 'CZ': 2, 'CCZ': 3, 'MX': 1, 'MINUS': 1, 'CX': 2}
+        arity = {'AND': 3, 'UNAND': 3, 'Z': 1, 'CZ': 2, 'CCZ': 3, 'MX': 1, 'MINUS': 1, 'CX': 2, 'X': 1, 'ALLOC': 1, 'FREE': 1}
         if self.kind not in arity or len(self.wires) != arity[self.kind] or len(set(self.wires)) != len(self.wires):
             raise ValueError('invalid instruction kind or arity')
         if any(type(q) is not int or q < 0 for q in self.wires):
@@ -101,6 +101,8 @@ class Instruction:
         return op
 
     def hybrid_blocks(self, primitive: str) -> tuple[HybridState, ...]:
+        if self.kind in ('ALLOC', 'FREE'):
+            return ()
         if self.kind == 'MX':
             return local_hybrid('H'), local_hybrid('X')
         return (local_hybrid(self.kind, primitive),)
@@ -201,6 +203,8 @@ class Protocol:
             if op.stage != stage:
                 if stage is not None: lines.append('barrier q;')
                 lines.append('// '+op.stage); stage = op.stage
+            if op.kind in ('ALLOC', 'FREE'):
+                continue  # clean-wire lifetime annotations, no physical gate
             if op.kind == 'MX':
                 emit(local_word('H'), op.wires)
                 lines.append(f'c[{op.outcome}] = measure q[{op.wires[0]}];')
@@ -268,6 +272,10 @@ class ResourceState:
             native(local_word('X'), op.wires, op.outcome)
             occupied.discard(q); measures += 1
             if op.stage not in rounds: rounds += (op.stage,)
+        elif op.kind == 'ALLOC':
+            occupied.add(op.wires[0])
+        elif op.kind == 'FREE':
+            occupied.remove(op.wires[0])
         else:
             native(local_word(op.kind, primitive), op.wires, op.guard)
             if op.kind == 'AND': occupied.add(op.wires[2])

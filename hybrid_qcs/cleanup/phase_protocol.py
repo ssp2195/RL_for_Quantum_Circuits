@@ -88,7 +88,18 @@ def verify_phase(p: CleanupProblem, protocol: PhaseProtocol | dict, *,
         ledger = ResourceState.zero(pr.width)
         for op in pr.ops:
             check_cancel(cancel)
-            if op.kind in ('AND', 'UNAND'):
+            if op.kind in ('ALLOC', 'FREE'):
+                t = op.wires[0]
+                if t < p.n or values[t] or (t in reserved) != (op.kind == 'FREE'):
+                    raise ValueError('invalid clean-wire lifetime')
+                if op.kind == 'ALLOC': reserved.add(t)
+                else: reserved.remove(t)
+            elif op.kind == 'X':
+                t = op.wires[0]
+                if t >= p.n and t not in reserved:
+                    raise ValueError('X on unallocated auxiliary')
+                values[t] = plus(values[t], frozenset({0}))
+            elif op.kind in ('AND', 'UNAND'):
                 c, d, t = op.wires
                 if t < p.n:
                     raise ValueError('structured AND must target an auxiliary wire')
