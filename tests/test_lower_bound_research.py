@@ -27,3 +27,16 @@ def test_t2_and_t3():
 def test_existing_bnns():
     for case in CASES:
         assert study(case)['status'] in ('certified_minimum_rank_streaming_menu','no_quadratic_completion')
+
+def test_restricted_activation_and_measured_erase():
+    case=STRUCTURED
+    domain=tuple(x for x in range(1<<case.n) if x.bit_count()<=case.radius)
+    comp=completions(case,domain)['valid'][0]
+    for b in (1,2):
+        m=stream(case,comp,b,True,True,True)
+        c=stream(case,comp,b,False,True,True)
+        assert m['certified'] and c['certified']
+        assert m['parity_measurements']==4
+        assert m['resources']['measurements']>4
+        assert m['tau']==16
+        assert m['resources']['t_count']<=c['resources']['t_count']
