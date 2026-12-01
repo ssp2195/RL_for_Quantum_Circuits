@@ -143,11 +143,35 @@ class Frontier:
         return replace(self,tail=append_event(self.tail,op,'and4'),
                        resource=self.resource.append(op,'and4',problem))
 
-def activation_anf(case):
+def restricted_table(case, value):
+    """Unique degree<=r perturbation ANF, re-expressed in original x."""
+    coeff=[0]*(1<<case.n)
+    for e in range(1<<case.n):
+        if e.bit_count()<=case.radius:
+            coeff[e]=value(e^case.reference)
+            sub=(e-1)&e
+            if e:
+                while True:
+                    coeff[e]^=coeff[sub]
+                    if not sub: break
+                    sub=(sub-1)&e
+    return tuple(sum(coeff[e] for e in range(1<<case.n)
+                     if e&(x^case.reference)==e)&1 for x in range(1<<case.n))
+
+def activation_tables(case, restricted=False):
     nominal=layer(case,case.reference)
-    return tuple(BooleanPhaseProblem.from_truth_table('activation',
-                 tuple((layer(case,x)^nominal)>>j&1 for x in range(1<<case.n))).target_polynomial
-                 for j in range(len(case.weights[0])))
+    result=[]
+    for j in range(len(case.weights[0])):
+        def value(x): return (layer(case,x)^nominal)>>j&1
+        table=restricted_table(case,value) if restricted else tuple(value(x) for x in range(1<<case.n))
+        assert all(table[x]==value(x) for x in range(1<<case.n)
+                   if (x^case.reference).bit_count()<=case.radius)
+        result.append(table)
+    return tuple(result)
+
+def activation_anf(case, restricted=False):
+    return tuple(BooleanPhaseProblem.from_truth_table('activation',table).target_polynomial
+                 for table in activation_tables(case,restricted))
 
 def evaluator(anf,n,target,scratch):
     """Exact coherent compute of y_j into a clean target, reusable AND scratch."""
@@ -172,17 +196,18 @@ def inverse(ops):
     return tuple(Instruction({'AND':'UNAND','UNAND':'AND'}.get(op.kind,op.kind),
                              op.wires,'prepare') for op in reversed(ops))
 
-def stream(case, completion, b, measured):
+def stream(case, completion, b, measured, restricted=False, activation_measured=False):
     s,linear,edges,corrected,pairs=completion
     if b < 1:
         raise ValueError('positive batch budget required')
     n=case.n
-    nominal=layer(case,case.reference)
-    full=tuple(phase(layer(case,x)^nominal,linear,edges) for x in range(1<<n))
+    tables=activation_tables(case,restricted)
+    full=tuple(phase(sum(table[x]<<j for j,table in enumerate(tables)),linear,edges)
+               for x in range(1<<n))
     assert all(full[x] == (predict(case,x)^predict(case,case.reference))
                for x in range(1<<n) if (x^case.reference).bit_count()<=case.radius)
     problem=BooleanPhaseProblem.from_truth_table(case.name+'-completion',full)
-    anfs=activation_anf(case)
+    anfs=tuple(BooleanPhaseProblem.from_truth_table('activation',table).target_polynomial for table in tables)
     count=min(b,s)*2
     scratch=n+count+1
     direct=tuple(len(a)==1 and next(iter(a)).bit_count()==2 for a in anfs)
@@ -192,7 +217,8 @@ def stream(case, completion, b, measured):
     evs=tuple((Instruction('AND',(*bits(next(iter(a))),target),'prepare'),)
               if d else evaluator(a,n,target,scratch) for a,d in zip(anfs,direct))
     # Compute and erase each activation, with all temporary AND costs included.
-    tau=2*sum(4 for ev in evs for op in ev if op.kind in ('AND','UNAND'))
+    tau=sum((1 if d and activation_measured else 2)*sum(4 for op in ev if op.kind in ('AND','UNAND'))
+            for ev,d in zip(evs,direct))
     node=Frontier(None,ResourceState.zero(width),remaining=pairs)
     passes=0
     def emit(op):
@@ -211,8 +237,14 @@ def stream(case, completion, b, measured):
             if lin>>j&1: emit(Instruction('Z',(target,),'consumer'))
             for outcome,mask in corrections:
                 if mask>>j&1: emit(Instruction('Z',(target,),'consumer',guard=outcome))
-            for op in inverse(ev): emit(op)
-            if not direct[j]: emit(Instruction('FREE',(target,),'prepare'))
+            if direct[j] and activation_measured:
+                outcome=node.next_outcome
+                emit(Instruction('MX',(target,),f'activation_measure_{outcome}',outcome=outcome))
+                emit(Instruction('CZ',ev[0].wires[:2],f'activation_correct_{outcome}',guard=outcome))
+                node=replace(node,next_outcome=outcome+1)
+            else:
+                for op in inverse(ev): emit(op)
+                if not direct[j]: emit(Instruction('FREE',(target,),'prepare'))
     while node.remaining:
         batch=node.remaining[:b]
         regs=tuple((n+k,mask) for k,mask in enumerate(mask for pair in batch for mask in pair))
@@ -241,10 +273,13 @@ def stream(case, completion, b, measured):
     batches=ceil(s/b)
     assert resources['peak_aux'] <= 2*b+1+aux
     assert resources['t_count'] <= (batches+1 if measured else max(1,2*batches))*tau
-    assert resources['measurements'] <= 2*s
+    parity_measurements=sum(op.kind=='MX' and op.stage.startswith('parity_batch_') for op in protocol.ops)
+    assert parity_measurements <= 2*s
+    assert resources['measurements'] >= parity_measurements
     assert resources == node.resource.report()
     return dict(b=b,rank=2*s,phase_batches=batches,passes=passes,tau=tau,
-                evaluator_aux=1+aux,measured=measured,resources=resources,
+                evaluator_aux=1+aux,measured=measured,restricted_evaluator=restricted,
+                activation_measured=activation_measured,parity_measurements=parity_measurements,resources=resources,
                 completion_linear=linear,completion_edges=edges,
                 certified=True,protocol=protocol.payload())
 
@@ -290,14 +325,37 @@ def study(case, original=True):
             if 2*comp[0]!=rank: break
             for b in range(1,max(1,comp[0])+1):
                 for measured in (True,False):
-                    candidates.append(stream(case,comp,b,measured))
+                    for restricted in (False,True):
+                        candidates.append(stream(case,comp,b,measured,restricted))
+                        if any(len(a)==1 and next(iter(a)).bit_count()==2 for a in activation_anf(case,restricted)):
+                            candidates.append(stream(case,comp,b,measured,restricted,True))
         assert all(c['phase_batches']==ceil(rank/(2*c['b'])) for c in candidates)
     else: rank=None
     frontier=pareto(candidates)
     for c in frontier: c.pop('protocol')
+    # T2 rank-zero completion: no need to materialize the activation outputs.
+    # Compile the XOR of their ANFs directly using the unchanged native backend.
+    direct_phase=[]
+    if rank==0:
+        for comp in valid:
+            if comp[0]: break
+            for restricted in (False,True):
+                tables=activation_tables(case,restricted)
+                truth2=tuple(sum(tables[j][x] for j in bits(comp[1]))&1
+                             for x in range(1<<case.n))
+                assert all(truth2[x]==predict(case,x)^predict(case,case.reference) for x in domain)
+                p=BooleanPhaseProblem.from_truth_table(case.name+'-linear-completion',truth2)
+                k=sum(m.bit_count()>=3 for m in p.target_polynomial)
+                for mode in ('direct','measured'):
+                    pr=compile_boolean_phase(p,(mode,)*k)
+                    v=verify_phase(p,pr)
+                    assert v['valid'],v
+                    pr.persistent_tail()
+                    direct_phase.append(dict(mode=mode,restricted_evaluator=restricted,resources=v['resources']))
+        direct_phase=pareto(direct_phase)
     return dict(name=case.name,n=case.n,radius=case.radius,t1=t1(case.n,case.radius,case.n),
                 t2=result,minimum_completion_rank=rank,completion_count=len(valid),
-                candidates=len(candidates),streaming_pareto=frontier,
+                candidates=len(candidates),streaming_pareto=frontier,t2_direct_linear_pareto=direct_phase,
                 original_full_cube_baseline=baseline,restricted_anf_baselines=endpoints,
                 status='certified_minimum_rank_streaming_menu' if valid else 'no_quadratic_completion')
 
