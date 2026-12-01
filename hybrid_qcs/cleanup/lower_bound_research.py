@@ -179,14 +179,18 @@ def stream(case, completion, b, measured):
     n=case.n
     nominal=layer(case,case.reference)
     full=tuple(phase(layer(case,x)^nominal,linear,edges) for x in range(1<<n))
+    assert all(full[x] == (predict(case,x)^predict(case,case.reference))
+               for x in range(1<<n) if (x^case.reference).bit_count()<=case.radius)
     problem=BooleanPhaseProblem.from_truth_table(case.name+'-completion',full)
     anfs=activation_anf(case)
     count=min(b,s)*2
     scratch=n+count+1
-    aux=max((max(0,k.bit_count()-1) for a in anfs for k in a),default=0)
+    direct=tuple(len(a)==1 and next(iter(a)).bit_count()==2 for a in anfs)
+    aux=max((max(0,k.bit_count()-1) for a,d in zip(anfs,direct) if not d for k in a),default=0)
     width=scratch+aux
     target=n+count
-    evs=tuple(evaluator(a,n,target,scratch) for a in anfs)
+    evs=tuple((Instruction('AND',(*bits(next(iter(a))),target),'prepare'),)
+              if d else evaluator(a,n,target,scratch) for a,d in zip(anfs,direct))
     # Compute and erase each activation, with all temporary AND costs included.
     tau=2*sum(4 for ev in evs for op in ev if op.kind in ('AND','UNAND'))
     node=Frontier(None,ResourceState.zero(width),remaining=pairs)
@@ -198,7 +202,9 @@ def stream(case, completion, b, measured):
         nonlocal passes
         passes+=1
         for j,ev in enumerate(evs):
-            emit(Instruction('ALLOC',(target,),'prepare'))
+            if not (lin>>j&1 or any(mask>>j&1 for _,mask in registers+corrections)):
+                continue
+            if not direct[j]: emit(Instruction('ALLOC',(target,),'prepare'))
             for op in ev: emit(op)
             for q,mask in registers:
                 if mask>>j&1: emit(Instruction('CX',(target,q),'prepare'))
@@ -206,7 +212,7 @@ def stream(case, completion, b, measured):
             for outcome,mask in corrections:
                 if mask>>j&1: emit(Instruction('Z',(target,),'consumer',guard=outcome))
             for op in inverse(ev): emit(op)
-            emit(Instruction('FREE',(target,),'prepare'))
+            if not direct[j]: emit(Instruction('FREE',(target,),'prepare'))
     while node.remaining:
         batch=node.remaining[:b]
         regs=tuple((n+k,mask) for k,mask in enumerate(mask for pair in batch for mask in pair))
